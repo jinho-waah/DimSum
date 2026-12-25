@@ -1,0 +1,167 @@
+import CoreGraphics
+import XCTest
+@testable import DisplayCore
+
+final class DisplayCoreTests: XCTestCase {
+    func testDDCMessages() {
+        XCTAssertEqual(DDCMessage.read(0x10), [0x82, 0x01, 0x10, 0xAC])
+        XCTAssertEqual(DDCMessage.write(0x10, 50), [0x84, 0x03, 0x10, 0x00, 0x32, 0x9A])
+        // U27G4가 실제로 보낸 대비 50/100 응답.
+        var reply: [UInt8] = [0x6E, 0x88, 0x02, 0x00, 0x12, 0x00, 0x00, 0x64, 0x00, 0x32, 0xF0]
+        let value = DDCMessage.parse(reply, for: 0x12)
+        XCTAssertEqual(value?.current, 50)
+        XCTAssertEqual(value?.maximum, 100)
+        XCTAssertNil(DDCMessage.parse(reply, for: 0x10), "다른 항목의 응답을 밝기로 읽으면 안 된다")
+        reply[9] = 0x33
+        XCTAssertNil(DDCMessage.parse(reply, for: 0x12), "깨진 응답은 버려야 한다")
+    }
+
+    func testBrightnessSplitsBetweenBacklightAndSignal() {
+        for percent in 10...100 {
+            let value = Double(percent) / 100
+            let parts = Brightness.split(value)
+            XCTAssertTrue(parts.hardware == 0 || parts.software == 1)
+            XCTAssertEqual(Brightness.join(hardware: parts.hardware, software: parts.software), value, accuracy: 0.0001)
+        }
+    }
+
+    func testSteppingSnapsAndStaysInRange() {
+        XCTAssertEqual(Brightness.stepped(from: 0.563, up: true), 0.60, accuracy: 0.0001)
+        XCTAssertEqual(Brightness.stepped(from: 0.563, up: false), 0.55, accuracy: 0.0001)
+        XCTAssertEqual(Brightness.stepped(from: 0.1, up: false), 0.1)
+        XCTAssertEqual(Brightness.stepped(from: 1.0, up: true), 1.0)
+        // 눈금 위의 모든 값에서 정확히 한 단계씩 움직여야 한다.
+        for tick in 3...19 {
+            let value = Double(tick) * 0.05
+            XCTAssertEqual(Brightness.stepped(from: value, up: true), value + 0.05, accuracy: 0.0001)
+            XCTAssertEqual(Brightness.stepped(from: value, up: false), value - 0.05, accuracy: 0.0001)
+        }
+    }
+
+    func testDisplaysFollowPhysicalOrderAndKeepTheirNames() {
+        let displays = [1, 2, 3].map { Display(id: "\($0)", displayID: $0, name: "U27G4 (\($0))") }
+        let x: [CGDirectDisplayID: CGFloat] = [1: 0, 2: 1920, 3: -1080]
+        let result = DisplayLayout.leftToRight(displays) { CGRect(x: x[$0]!, y: 0, width: 1080, height: 1080) }
+        XCTAssertEqual(result.map(\.name), ["U27G4 (3)", "U27G4 (1)", "U27G4 (2)"])
+    }
+
+    func testReplugsKeepTheLimitButFailuresStopQuickly() {
+        let start = Date()
+        var replugged = AttemptLog()
+        for count in 0..<6 {
+            XCTAssertTrue(replugged.begin(at: start + Double(count)), "\(count + 1)번째 재연결")
+            replugged.succeed()
+        }
+        XCTAssertFalse(replugged.begin(at: start + 10), "끝없이 깜빡이면 안 된다")
+        XCTAssertTrue(replugged.begin(at: start + 700))
+        var failing = AttemptLog()
+        XCTAssertTrue(failing.begin(at: start))
+        XCTAssertTrue(failing.begin(at: start + 1))
+        XCTAssertFalse(failing.begin(at: start + 2))
+    }
+
+    func testInputListComesFromRealCapabilityStrings() {
+        // 실제 U27G4 두 대의 응답 일부. 한 대는 괄호 안 끝에 공백이 있다.
+        XCTAssertEqual(MonitorInput.parse(
+            capabilities: "(prot(monitor)vcp(02 14(01 05 06 08 0B) 16 18 1A 52 60(0F 11 12) F8E112(00 01) 62))"),
+            [0x0F, 0x11, 0x12])
+        XCTAssertEqual(MonitorInput.parse(
+            capabilities: "(prot(monitor)vcp(02 14(05 06 08 0B) 52 60(0F 11 12 ) 62 F8E181(0F 11 12 )))"),
+            [0x0F, 0x11, 0x12])
+        XCTAssertEqual(MonitorInput.parse(capabilities: "(vcp(10 12))"), [])
+        XCTAssertEqual([0x0F, 0x11, 0x12].map(MonitorInput.name), ["DisplayPort 1", "HDMI 1", "HDMI 2"])
+    }
+
+    func testImageTableStaysValidAndNeutralKeepsOriginal() {
+        let ramp = (0..<256).map { Float($0) / 255 }
+        let base = [ramp, ramp.map { $0 * 0.9 }, ramp.map { $0 * $0 }]
+        for (made, original) in zip(ImageAdjustments().table(from: base, dim: 1), base) {
+            for (a, b) in zip(made, original) { XCTAssertEqual(a, b, accuracy: 0.0001) }
+        }
+        var extreme = ImageAdjustments()
+        for sign in [-1.0, 1.0] {
+            (extreme.temperature, extreme.gamma, extreme.contrast) = (sign, sign, sign * 0.5)
+            XCTAssertTrue(extreme.table(from: base, dim: 0.2).joined().allSatisfy { (0...1).contains($0) })
+        }
+        var warm = ImageAdjustments(); warm.temperature = 0.5
+        let table = warm.table(from: [ramp, ramp, ramp], dim: 1)
+        XCTAssertGreaterThan(table[0][255], table[1][255])
+        XCTAssertGreaterThan(table[1][255], table[2][255])
+    }
+
+    func testMediaKeyDecoding() {
+        XCTAssertEqual(MediaKey.decode(0x0002_0A00)?.key, .brightnessUp)
+        XCTAssertEqual(MediaKey.decode(0x0003_0A00)?.key, .brightnessDown)
+        XCTAssertEqual(MediaKey.decode(0x0003_0A00)?.isDown, true)
+        XCTAssertEqual(MediaKey.decode(0x0003_0B00)?.isDown, false)
+        XCTAssertNil(MediaKey.decode(0x0010_0A00), "재생 키는 건드리지 않는다")
+    }
+
+    func testChangingMainKeepsRelativePositions() {
+        let old: [CGDirectDisplayID: Placement] = [
+            1: Placement(x: 0, y: 0), 2: Placement(x: 1920, y: -389), 3: Placement(x: -1080, y: -357)]
+        let new = DisplaySystem.moved(old, main: 2)
+        XCTAssertEqual(new[2], Placement(x: 0, y: 0))
+        XCTAssertEqual(new[1], Placement(x: -1920, y: 389))
+        XCTAssertEqual(new[3], Placement(x: -3000, y: 32))
+    }
+
+    func testResolutionChangeKeepsRefreshWhenPossible() {
+        let big = ScreenMode.Size(width: 2560, height: 1440, hiDPI: true)
+        let modes = [60, 120, 144].map { ScreenMode(size: big, refresh: $0) }
+        XCTAssertEqual(DisplaySystem.preferred(big, refresh: 120, in: modes)?.refresh, 120)
+        XCTAssertEqual(DisplaySystem.preferred(big, refresh: 75, in: modes)?.refresh, 144)
+        XCTAssertNil(DisplaySystem.preferred(.init(width: 1, height: 1, hiDPI: false), refresh: 60, in: modes))
+    }
+
+    @MainActor
+    func testFastDragSkipsIntermediateValuesAndEndsOnLast() async throws {
+        let client = FakeClient()
+        let model = BrightnessModel(client: client)
+        await model.refresh()
+        for tick in 0...40 {
+            model.setAll(0.75 - Double(tick) * 0.0075)
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        let values = await client.values, writes = await client.writes
+        XCTAssertEqual(values.count, 3)
+        for value in values.values { XCTAssertEqual(value, 0.45, accuracy: 0.0001) }
+        XCTAssertLessThan(writes, 41 * 3)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    @MainActor
+    func testOneFailedDisplayStaysVisibleAndShowsRealValue() async throws {
+        let client = FakeClient(failing: "1")
+        let model = BrightnessModel(client: client)
+        await model.refresh()
+        model.setAll(0.3)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNotNil(model.errorMessage)
+        let shown = Dictionary(uniqueKeysWithValues: model.items.map { ($0.id, $0.value) })
+        XCTAssertEqual(shown, ["1": 0.8, "2": 0.3, "3": 0.3])
+    }
+}
+
+private actor FakeClient: BrightnessControlling {
+    var values: [String: Double] = ["1": 0.8, "2": 0.8, "3": 0.8]
+    var writes = 0
+    let failing: String?
+
+    init(failing: String? = nil) { self.failing = failing }
+
+    func displays() -> [Display] {
+        ["1", "2", "3"].map { Display(id: $0, displayID: UInt32($0)!, name: "U27G4") }
+    }
+
+    func brightness(of display: Display) -> Double { values[display.id]! }
+
+    func setBrightness(_ value: Double, of display: Display) async throws {
+        writes += 1
+        // 실패가 먼저 끝나고 다른 모니터의 성공이 나중에 오는 순서를 재현한다.
+        if display.id == failing { throw DisplayError(errorDescription: "응답 없음") }
+        try await Task.sleep(for: .milliseconds(10))
+        values[display.id] = value
+    }
+}
