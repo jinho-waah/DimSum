@@ -41,6 +41,9 @@ struct EDID: Equatable {
 
     var maximumRefresh: Int { Int((timings.map(\.refresh).max() ?? 0).rounded()) }
 
+    /// 패널의 실제 픽셀 크기. 화면을 회전해도 바뀌지 않는다.
+    var panel: Timing? { timings.max { $0.width * $0.height < $1.width * $1.height } }
+
     /// 상한보다 높은 주사율을 뺀 사양표. 안전하게 만들 수 없으면 nil.
     ///
     /// 짧은 번호(VIC)로 적힌 모드는 건드리지 않는다. 쓸 만한 해상도 중 120Hz를 넘는 번호가 없어서,

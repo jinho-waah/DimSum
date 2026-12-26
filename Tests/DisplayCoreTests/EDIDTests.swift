@@ -28,6 +28,10 @@ final class EDIDTests: XCTestCase {
         XCTAssertEqual(edid.maximumRefresh, 160)
         XCTAssertEqual(refreshes(edid, 3840), [30, 60, 75, 100, 120, 144, 160])
         XCTAssertEqual(try XCTUnwrap(EDID(hdmi)).maximumRefresh, 120)
+        for bytes in [displayPort, hdmi] {
+            let panel = try XCTUnwrap(EDID(bytes)?.panel)
+            XCTAssertEqual([panel.width, panel.height], [3840, 2160])
+        }
     }
 
     func testLimitRemovesOnlyFasterModes() throws {

@@ -35,6 +35,9 @@ public final class AppModel: ObservableObject {
     /// 120Hz가 넘는 모니터를 연결하면 120Hz로 제한할지.
     @Published public private(set) var limitsAutomatically: Bool
     @Published public private(set) var isLimiting = false
+    /// HiDPI 해상도를 더한 모델과 그 전의 파일 내용. 파일이 없었으면 빈 값이다.
+    @Published private var originalResolutionFiles: [String: Data]
+    @Published public private(set) var isChangingSizes = false
     @Published public var message: String?
 
     var trialSeconds = 15
@@ -54,6 +57,7 @@ public final class AppModel: ObservableObject {
         presets = Self.load("presets") ?? []
         virtualConfigs = Self.load("virtualScreens") ?? []
         refreshLimits = Self.load("refreshLimits") ?? [:]
+        originalResolutionFiles = Self.load("originalResolutionFiles") ?? [:]
         limitsAutomatically = UserDefaults.standard.object(forKey: "limitsAutomatically") as? Bool ?? true
         protectsLayout = UserDefaults.standard.bool(forKey: "protectsLayout")
     }
@@ -242,7 +246,11 @@ public final class AppModel: ObservableObject {
     }
 
     /// 사양표를 바꾸고, 모니터가 다시 나타나 상한이 실제로 지켜지는지까지 확인한다.
-    private func applyLimit(_ limit: Int?, to display: Display, output: String, mode: ScreenMode?) async -> Bool {
+    /// 더 기다릴 것이 있으면 `isReady`로 넘긴다. 끝내 준비되지 않아도 쓰던 해상도로는 돌려놓는다.
+    private func applyLimit(
+        _ limit: Int?, to display: Display, output: String, mode: ScreenMode?,
+        until isReady: (CGDirectDisplayID) -> Bool = { _ in true }
+    ) async -> Bool {
         isLimiting = true
         defer { isLimiting = false }
         do {
@@ -251,10 +259,12 @@ public final class AppModel: ObservableObject {
             message = error.localizedDescription
             return false
         }
-        for _ in 0..<20 {
+        for attempt in 1...20 {
             try? await Task.sleep(for: .milliseconds(500))
             guard let found = try? await controller.displays().first(where: { $0.id == display.id }) else { continue }
             if let limit, !Self.obeys(limit, found.displayID) { continue }
+            let ready = isReady(found.displayID)
+            guard ready || attempt == 20 else { continue }
             // 다시 연결되면 macOS가 낮은 주사율을 고르기도 하므로 쓰던 해상도로 맞춘다.
             let refresh = mode.map { min($0.refresh, limit ?? $0.refresh) }
             if let mode, let target = DisplaySystem.preferred(
@@ -264,7 +274,7 @@ public final class AppModel: ObservableObject {
             if limit != nil { limitAttempts[display.id]?.succeed() }
             await self.refresh()
             await details[display.id]?.loadConnection()
-            return true
+            return ready
         }
         message = nil
         await self.refresh()
@@ -324,6 +334,70 @@ public final class AppModel: ObservableObject {
     private func forgetDisconnected(_ matches: (Display) -> Bool) {
         disconnected.removeAll(where: matches)
         Self.save(disconnected, "disconnected")
+    }
+
+    // MARK: HiDPI 해상도 추가
+
+    public func hasMoreSizes(_ display: Display) -> Bool { originalResolutionFiles[ResolutionFile(display).name] != nil }
+
+    /// HiDPI 해상도를 촘촘하게 더하거나, 더하기 전으로 되돌린다. 같은 모델인 모니터에 모두 적용된다.
+    public func setMoreSizes(_ on: Bool, on detail: DisplayDetail) async {
+        guard !isChangingSizes, !isLimiting, trial == nil, on != hasMoreSizes(detail.display) else { return }
+        isChangingSizes = true
+        defer { isChangingSizes = false }
+        let file = ResolutionFile(detail.display)
+        var succeeded = false
+        do {
+            let command: String
+            if on {
+                command = try file.writeCommand(file.contents(adding: await sizesToAdd(for: detail.display)))
+                // 중간에 앱이 죽어도 되돌릴 수 있도록 먼저 기록한다.
+                saveOriginal(file.contents ?? Data(), of: file)
+            } else {
+                command = file.restoreCommand(originalResolutionFiles[file.name] ?? Data())
+            }
+            succeeded = try await Administrator.run(
+                command, reason: on ? "DimSum이 이 모니터에 HiDPI 해상도를 추가합니다." : "DimSum이 추가한 HiDPI 해상도를 지웁니다.")
+            message = nil
+        } catch { message = error.localizedDescription }
+        // 더하지 못했거나 다 지웠으면 기록도 남기지 않는다.
+        if succeeded != on { saveOriginal(nil, of: file) }
+        if succeeded { await reloadSizes(from: file) }
+    }
+
+    private func sizesToAdd(for display: Display) async throws -> [ScreenMode.Size] {
+        let panel = await Task.detached { MonitorPort(displayID: display.displayID)?.edid()?.panel }.value
+        guard let panel else { throw DisplayError(errorDescription: "모니터의 사양표를 읽을 수 없습니다.") }
+        return ResolutionFile.sizes(for: panel)
+    }
+
+    /// macOS는 모니터가 연결될 때 파일을 읽으므로, 지금 쓰는 사양표를 한 번 더 적용해 다시 연결되게 한다.
+    private func reloadSizes(from file: ResolutionFile) async {
+        func sizes(_ id: CGDirectDisplayID) -> Set<ScreenMode.Size> { Set(DisplaySystem.modes(of: id).map(\.size)) }
+        var unchanged: [String] = []
+        for display in displays.filter({ ResolutionFile($0).name == file.name }) {
+            let before = sizes(display.displayID)
+            let mode = DisplaySystem.mode(of: display.displayID)
+            guard let output = MonitorPort.output(of: display.displayID),
+                  await applyLimit(
+                      refreshLimit(for: display), to: display, output: output, mode: mode,
+                      // 다시 연결되는 동안에는 목록이 비어 있을 수 있다.
+                      until: { ![[], before].contains(sizes($0)) })
+            else {
+                unchanged.append(display.name)
+                continue
+            }
+            // 쓰던 해상도까지 지워졌으면 배치 보호가 그리로 되돌리려 하지 않도록 지금 배치를 새로 기억한다.
+            if details[display.id]?.mode?.size != mode?.size { layoutChangedByUser() }
+        }
+        guard !unchanged.isEmpty else { return }
+        message = "\(unchanged.joined(separator: ", ")) 모니터의 해상도 목록이 아직 바뀌지 않았습니다. "
+            + "모니터 케이블을 뽑았다 꽂거나 Mac을 재시동해 주세요."
+    }
+
+    private func saveOriginal(_ contents: Data?, of file: ResolutionFile) {
+        originalResolutionFiles[file.name] = contents
+        Self.save(originalResolutionFiles, "originalResolutionFiles")
     }
 
     // MARK: 음량

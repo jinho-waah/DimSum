@@ -51,6 +51,13 @@ private struct ScreenControls: View {
                 Text("\(String(size.width)) × \(String(size.height))\(size.hiDPI ? " HiDPI" : "")").tag(Optional(size))
             }
         }
+        if (detail.maximumRefresh ?? 0) > 0 {
+            Toggle("HiDPI 해상도 더 보기", isOn: Binding(get: { app.hasMoreSizes(detail.display) }, set: { on in
+                Task { await app.setMoreSizes(on, on: detail) }
+            }))
+            .disabled(app.isChangingSizes || app.isLimiting || app.trial != nil)
+            .help("글자 크기를 더 세밀하게 고를 수 있도록 HiDPI 해상도를 추가합니다. 같은 모델의 모니터에 모두 적용되고, 바꿀 때 관리자 암호를 묻고 화면이 잠깐 꺼질 수 있습니다.")
+        }
         HStack(spacing: 12) {
             Choice("주사율", selection: Binding(get: { mode }, set: { next in
                 if let next { app.tryMode(next, on: detail) }
