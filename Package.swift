@@ -10,5 +10,6 @@ let package = Package(
         .target(name: "DisplayCore", dependencies: ["VirtualDisplay"]),
         .executableTarget(name: "DimSum", dependencies: ["DisplayCore"]),
         .testTarget(name: "DisplayCoreTests", dependencies: ["DisplayCore"]),
+        .testTarget(name: "DimSumTests", dependencies: ["DimSum"]),
     ]
 )
