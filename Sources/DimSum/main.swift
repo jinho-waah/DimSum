@@ -15,14 +15,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PanelView(app: app, brightness: app.brightness, keys: keys, panel: panelState)
     }
     private var statusItem: NSStatusItem!
+    private var look: MenuBarLook?
     private var subscription: AnyCancellable?
     private var trialSubscription: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.image = DumplingIcon.make()
-        statusItem.button?.imagePosition = .imageLeading
-        statusItem.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)
+        look = statusItem.button.map { MenuBarLook(button: $0, file: MenuBarLook.file) }
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
 
@@ -32,7 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             // 숫자 자릿수가 바뀌어도 폭이 같아야 여기에 매달린 패널이 좌우로 흔들리지 않는다.
             let text = (shows ? self.model.overall : nil).map { " " + percent($0).padding(toLength: 4, withPad: "\u{2007}", startingAt: 0) } ?? ""
-            if self.statusItem.button?.title != text { self.statusItem.button?.title = text }
+            self.look?.show(text)
         }
 
         // 확인이 필요한 변경은 패널이 닫혀 있어도 보이도록 연다.
