@@ -24,10 +24,16 @@ public protocol BrightnessControlling: Sendable {
     func setBrightness(_ value: Double, of display: Display) async throws
     /// 키보드의 밝기 키를 누르면 macOS가 직접 밝기를 바꾸는 화면인지.
     func followsSystemKeys(_ display: Display) async -> Bool
+    /// macOS가 직접 바꾸는 화면의 밝기가 바뀔 때마다 `changed`를 부른다. 다시 부르면 새로 등록한다.
+    func watchSystemBrightness(of display: Display, changed: @escaping @Sendable () -> Void) async
+    /// macOS가 직접 바꾸는 화면의 지금 밝기.
+    func systemBrightness(of display: Display) async throws -> Double
 }
 
 extension BrightnessControlling {
     public func followsSystemKeys(_ display: Display) async -> Bool { false }
+    public func watchSystemBrightness(of display: Display, changed: @escaping @Sendable () -> Void) async {}
+    public func systemBrightness(of display: Display) async throws -> Double { try await brightness(of: display) }
 }
 
 public enum Brightness {

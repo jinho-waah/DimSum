@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os
 
 /// Mac에 달린 화면의 실제 밝기. 키보드의 밝기 키와 제어 센터가 바꾸는 바로 그 값이다.
 /// 공개 헤더가 없는 시스템 함수를 쓴다.
@@ -7,12 +8,22 @@ struct Backlight {
     private typealias Can = @convention(c) (CGDirectDisplayID) -> Bool
     private typealias Get = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
     private typealias Set = @convention(c) (CGDirectDisplayID, Float) -> Int32
+    private typealias Watch = @convention(c) (CGDirectDisplayID, UnsafeRawPointer?, CFNotificationCallback) -> Int32
+    private typealias Unwatch = @convention(c) (CGDirectDisplayID, UnsafeRawPointer?) -> Int32
     private typealias Changed = @convention(c) (CGDirectDisplayID, Double) -> Void
 
     private static let can: Can? = PrivateSymbol.find("DisplayServicesCanChangeBrightness")
     private static let get: Get? = PrivateSymbol.find("DisplayServicesGetBrightness")
     private static let set: Set? = PrivateSymbol.find("DisplayServicesSetBrightness")
     private static let changed: Changed? = PrivateSymbol.find("DisplayServicesBrightnessChanged")
+
+    private static let watch: Watch? = PrivateSymbol.find("DisplayServicesRegisterForBrightnessChangeNotifications")
+    private static let unwatch: Unwatch? = PrivateSymbol.find("DisplayServicesUnregisterForBrightnessChangeNotifications")
+    /// 지금 지켜보는 화면. 내장 화면은 하나뿐이다.
+    private static let watched = OSAllocatedUnfairLock<(id: CGDirectDisplayID, changed: @Sendable () -> Void)?>(initialState: nil)
+
+    /// 등록한 것을 풀 때 알아보는 표시.
+    private static let observer = UnsafeRawPointer(bitPattern: 1)
 
     let displayID: CGDirectDisplayID
 
@@ -28,6 +39,18 @@ struct Backlight {
         var level: Float = 0
         guard let get = Self.get, get(displayID, &level) == 0, (0...1).contains(level) else { return nil }
         return Double(level)
+    }
+
+    /// 누가 바꾸었든 밝기가 바뀌면 부른다. 자동 밝기, 제어 센터, 밝기 키, 이 앱이 바꾼 것이 모두 온다.
+    /// 부르는 스레드는 정해져 있지 않다. 전에 지켜보던 것은 그만둔다.
+    func onChange(_ changed: @escaping @Sendable () -> Void) {
+        guard let watch = Self.watch, let unwatch = Self.unwatch else { return }
+        let old = Self.watched.withLock { watched in
+            defer { watched = (displayID, changed) }
+            return watched?.id
+        }
+        if let old { _ = unwatch(old, Self.observer) }
+        _ = watch(displayID, Self.observer) { _, _, _, _, _ in Backlight.watched.withLock { $0?.changed }?() }
     }
 
     func set(_ value: Double) -> Bool {

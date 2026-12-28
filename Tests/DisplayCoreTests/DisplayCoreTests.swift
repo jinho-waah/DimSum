@@ -180,6 +180,90 @@ final class DisplayCoreTests: XCTestCase {
         let writes = await client.writes
         XCTAssertEqual(writes, 0)
     }
+
+    @MainActor
+    func testBrightnessChangedOutsideIsShownWithoutTouchingOtherScreens() async throws {
+        let client = FakeClient(builtIn: "1")
+        let model = BrightnessModel(client: client)
+        await model.refresh()
+        // 자동 밝기가 서서히 어둡게 하는 상황.
+        for value in [0.75, 0.7, 0.65, 0.6] {
+            await client.systemSets("1", to: value)
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try await wait { model.items.map(\.value) == [0.6, 0.8, 0.8] }
+        let written = await client.written
+        XCTAssertEqual(written, [], "보여 주기만 하고 어느 화면에도 쓰지 않는다")
+    }
+
+    @MainActor
+    func testKeyStillMovesOtherScreensWhenTheChangeIsSeenFirst() async throws {
+        let client = FakeClient(builtIn: "1")
+        let model = BrightnessModel(client: client)
+        (model.followDuration, model.followInterval) = (0.15, .milliseconds(10))
+        await model.refresh()
+        await client.systemSets("1", to: 0.7375)
+        try await wait { model.items[0].value == 0.7375 }
+        XCTAssertTrue(model.followSystem())
+        try await wait { model.items.map(\.value) == [0.7375, 0.7375, 0.7375] }
+    }
+
+    @MainActor
+    func testNumberDoesNotJumpBackWhileChangingItHere() async throws {
+        // 쓴 뒤 잠깐은 옛 값이 읽히고, 이 앱이 쓴 것도 밖에서 바뀐 것처럼 신호로 돌아온다.
+        let client = FakeClient(builtIn: "1", lag: .milliseconds(150))
+        let model = BrightnessModel(client: client)
+        await model.refresh()
+        var shown: [Double] = []
+        let watching = model.$items.sink { shown.append($0[0].value) }
+        for tick in 1...40 {
+            model.set(0.8 - Double(tick) * 0.01, for: "1")
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(700))
+        watching.cancel()
+        XCTAssertEqual(shown, shown.sorted(by: >), "한 번도 거꾸로 가지 않는다")
+        XCTAssertEqual(try XCTUnwrap(shown.last), 0.4, accuracy: 0.0001)
+
+        // 바꾸기를 마친 뒤에 밖에서 바뀐 것은 다시 따라간다.
+        await client.systemSets("1", to: 0.5)
+        try await wait { model.items[0].value == 0.5 }
+    }
+
+    @MainActor
+    func testOutsideChangesAreFollowedAfterSleepAndReplug() async throws {
+        let client = FakeClient(builtIn: "1")
+        let model = BrightnessModel(client: client)
+        await model.refresh()
+        // 덮개를 닫아 내장 화면이 사라지고, 등록해 둔 것도 끊긴다.
+        await client.unplugBuiltIn()
+        await model.refresh()
+        XCTAssertEqual(model.items.map(\.id), ["2", "3"])
+        await client.plugBuiltIn()
+        await model.refresh()
+        await client.systemSets("1", to: 0.35)
+        try await wait { model.items.map(\.value) == [0.35, 0.8, 0.8] }
+    }
+
+    @MainActor
+    func testChangeDuringRefreshIsNotLost() async throws {
+        let client = FakeClient(builtIn: "1", slowRead: "3")
+        let model = BrightnessModel(client: client)
+        async let refreshed: Void = model.refresh()
+        // 내장 화면은 이미 읽었고 느린 모니터를 읽는 중이다.
+        try await Task.sleep(for: .milliseconds(100))
+        await client.systemSets("1", to: 0.42)
+        await refreshed
+        try await wait { model.items.first?.value == 0.42 }
+    }
+
+    /// 밖에서 바뀐 밝기는 1초 안에 보여야 한다.
+    @MainActor
+    private func wait(line: UInt = #line, _ condition: () -> Bool) async throws {
+        let end = Date() + 1
+        while !condition(), Date() < end { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(condition(), "1초 안에 바뀌지 않았다", line: line)
+    }
 }
 
 private actor FakeClient: BrightnessControlling {
@@ -188,22 +272,41 @@ private actor FakeClient: BrightnessControlling {
     var written: Set<String> = []
     let failing: String?
     let builtIn: String?
+    /// 쓴 밝기가 읽히기까지 걸리는 시간.
+    let lag: Duration
+    let slowRead: String?
+    private var isPluggedIn = true
+    private var changed: (@Sendable () -> Void)?
 
-    init(failing: String? = nil, builtIn: String? = nil) {
+    init(failing: String? = nil, builtIn: String? = nil, lag: Duration = .zero, slowRead: String? = nil) {
         self.failing = failing
         self.builtIn = builtIn
+        self.lag = lag
+        self.slowRead = slowRead
     }
+
+    func watchSystemBrightness(of display: Display, changed: @escaping @Sendable () -> Void) { self.changed = changed }
+
+    func unplugBuiltIn() { (isPluggedIn, changed) = (false, nil) }
+
+    func plugBuiltIn() { isPluggedIn = true }
 
     func followsSystemKeys(_ display: Display) -> Bool { display.id == builtIn }
 
-    /// macOS가 밝기 키를 받아 직접 바꾼 것을 흉내 낸다.
-    func systemSets(_ id: String, to value: Double) { values[id] = value }
-
-    func displays() -> [Display] {
-        ["1", "2", "3"].map { Display(id: $0, displayID: UInt32($0)!, name: "U27G4") }
+    /// 밝기 키나 자동 밝기로 macOS가 직접 바꾼 것을 흉내 낸다.
+    func systemSets(_ id: String, to value: Double) {
+        values[id] = value
+        if id == builtIn { changed?() }
     }
 
-    func brightness(of display: Display) -> Double { values[display.id]! }
+    func displays() -> [Display] {
+        ["1", "2", "3"].filter { isPluggedIn || $0 != builtIn }.map { Display(id: $0, displayID: UInt32($0)!, name: "U27G4") }
+    }
+
+    func brightness(of display: Display) async throws -> Double {
+        if display.id == slowRead { try await Task.sleep(for: .milliseconds(300)) }
+        return values[display.id]!
+    }
 
     func setBrightness(_ value: Double, of display: Display) async throws {
         writes += 1
@@ -211,6 +314,12 @@ private actor FakeClient: BrightnessControlling {
         // 실패가 먼저 끝나고 다른 모니터의 성공이 나중에 오는 순서를 재현한다.
         if display.id == failing { throw DisplayError(errorDescription: "응답 없음") }
         try await Task.sleep(for: .milliseconds(10))
-        values[display.id] = value
+        guard display.id == builtIn else { return values[display.id] = value }
+        Task {
+            changed?()
+            try? await Task.sleep(for: lag)
+            values[display.id] = value
+            changed?()
+        }
     }
 }

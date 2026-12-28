@@ -40,6 +40,14 @@ public actor DisplayController: BrightnessControlling {
 
     public func followsSystemKeys(_ display: Display) async -> Bool { devices[display.id]?.backlight != nil }
 
+    public func watchSystemBrightness(of display: Display, changed: @escaping @Sendable () -> Void) async {
+        devices[display.id]?.backlight?.onChange(changed)
+    }
+
+    public func systemBrightness(of display: Display) async throws -> Double {
+        try await device(display).systemBrightness()
+    }
+
     public func read(_ control: HardwareControl, of display: Display) async throws -> HardwareValue? {
         try await device(display).read(control)
     }
@@ -123,6 +131,17 @@ private final class DisplayDevice: @unchecked Sendable {
             try dim(to: software)
             return Brightness.join(
                 hardware: Double(hardware.current) / Double(hardware.maximum), software: software)
+        }
+    }
+
+    /// 자주 불리므로 `brightness()`와 달리 화면 신호는 건드리지 않고 읽기만 한다.
+    func systemBrightness() async throws -> Double {
+        try await perform { [self] in
+            guard let value = backlight?.value else {
+                throw DisplayError(errorDescription: "\(name) 화면의 밝기를 읽지 못했습니다.")
+            }
+            level = value
+            return value
         }
     }
 
