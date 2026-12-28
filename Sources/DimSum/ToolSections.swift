@@ -68,12 +68,14 @@ struct SettingsSection: View {
     @ObservedObject var keys: MediaKeys
     @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
+    @AppStorage("showsMenuBarBrightness") private var showsMenuBarBrightness = true
 
     var body: some View {
         Fold(title: "설정", id: "설정") {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("로그인할 때 자동으로 실행", isOn: Binding(get: { opensAtLogin }, set: setLogin))
                 ErrorLabel(message: loginError)
+                Toggle("메뉴바에 밝기 숫자 표시", isOn: $showsMenuBarBrightness)
                 Toggle("F1·F2와 밝기·음량 키 사용", isOn: Binding(get: { keys.isOn }, set: { keys.setOn($0) }))
                 if keys.needsPermission {
                     ErrorLabel(message: "키보드의 전용 밝기·음량 키를 쓰려면 입력 모니터링에서 DimSum을 허용해 주세요.")

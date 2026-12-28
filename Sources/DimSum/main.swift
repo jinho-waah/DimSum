@@ -26,10 +26,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
 
-        subscription = model.$items.receive(on: RunLoop.main).sink { [weak self] _ in
+        UserDefaults.standard.register(defaults: ["showsMenuBarBrightness": true])
+        let showsBrightness = UserDefaults.standard.publisher(for: \.showsMenuBarBrightness)
+        subscription = model.$items.combineLatest(showsBrightness).receive(on: RunLoop.main).sink { [weak self] _, shows in
             guard let self else { return }
             // 숫자 자릿수가 바뀌어도 폭이 같아야 여기에 매달린 패널이 좌우로 흔들리지 않는다.
-            let text = self.model.overall.map { " " + percent($0).padding(toLength: 4, withPad: "\u{2007}", startingAt: 0) } ?? ""
+            let text = (shows ? self.model.overall : nil).map { " " + percent($0).padding(toLength: 4, withPad: "\u{2007}", startingAt: 0) } ?? ""
             if self.statusItem.button?.title != text { self.statusItem.button?.title = text }
         }
 
@@ -96,6 +98,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refresh()
         panel.show(below: button)
     }
+}
+
+extension UserDefaults {
+    /// 메뉴바 아이콘 옆에 밝기 숫자를 보일지. KVO로 지켜보려면 속성 이름이 저장 키와 같아야 한다.
+    @objc dynamic var showsMenuBarBrightness: Bool { bool(forKey: "showsMenuBarBrightness") }
 }
 
 let app = NSApplication.shared
