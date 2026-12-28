@@ -23,6 +23,7 @@ final class LatestWriter {
 @Observable
 public final class DisplayDetail {
     public let display: Display
+    public let kind: ScreenKind
 
     public private(set) var modes: [ScreenMode] = []
     public private(set) var mode: ScreenMode?
@@ -57,6 +58,7 @@ public final class DisplayDetail {
     init(_ display: Display, controller: DisplayController) {
         self.display = display
         self.controller = controller
+        kind = DisplaySystem.kind(of: display.displayID)
     }
 
     /// macOS가 관리하는 값만 다시 읽는다.

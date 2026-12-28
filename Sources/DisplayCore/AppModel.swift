@@ -29,6 +29,10 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var trial: Trial?
     @Published public private(set) var presets: [Preset]
     @Published public private(set) var virtualConfigs: [VirtualScreenConfig]
+    /// 다른 방향이나 크기로 쓰도록 설정한 화면들.
+    @Published private var relays: [String: RelayConfig]
+    /// 지금 옮겨 보여주고 있는 화면들. 앱이 이것을 보고 그림을 보여줄 창을 띄운다.
+    @Published public private(set) var relayLinks: [RelayLink] = []
     @Published public private(set) var protectsLayout: Bool
     @Published private var layouts: LayoutMemory
     /// 모니터별 주사율 상한. 0은 사용자가 제한하지 않기로 고른 것이고, 없으면 자동 설정을 따른다.
@@ -52,11 +56,16 @@ public final class AppModel: ObservableObject {
     private var limitAttempts: [String: AttemptLog] = [:]
     private var guardTask: Task<Void, Never>?
     private var recentRestores: [Date] = []
+    private var isSyncingRelays = false
+    private var relaysNeedSync = false
+    /// 옮겨 보여주기를 그만두면서 앱이 화면을 옮겼는지.
+    private var relayMovedScreen = false
 
     public init() {
         brightness = BrightnessModel(client: controller)
         presets = Self.load("presets") ?? []
         virtualConfigs = Self.load("virtualScreens") ?? []
+        relays = Self.load("relays") ?? [:]
         refreshLimits = Self.load("refreshLimits") ?? [:]
         originalResolutionFiles = Self.load("originalResolutionFiles") ?? [:]
         limitsAutomatically = UserDefaults.standard.object(forKey: "limitsAutomatically") as? Bool ?? true
@@ -79,6 +88,11 @@ public final class AppModel: ObservableObject {
     }
 
     public func refresh() async {
+        await readDisplays()
+        await syncRelays()
+    }
+
+    private func readDisplays() async {
         await brightness.refresh()
         let found = (try? await controller.displays()) ?? []
         if displays != found { displays = found }
@@ -557,6 +571,178 @@ public final class AppModel: ObservableObject {
             if let index = virtualConfigs.firstIndex(where: { $0.id == config.id }) { virtualConfigs[index].isOn = false }
         }
         Self.save(virtualConfigs, "virtualScreens")
+    }
+
+    // MARK: 다른 방향이나 크기로 보여주기
+
+    public func relayRotation(of display: Display) -> Int { relays[display.id]?.rotation ?? 0 }
+    public func relayScale(of display: Display) -> Double { relays[display.id]?.scale ?? 1 }
+
+    /// 고를 수 있는 크기. 화면의 픽셀 수와 고른 방향에 맞춘다.
+    public func relaySizes(for display: Display) -> [(scale: Double, size: ScreenMode.Size)] {
+        guard let pixels = DisplaySystem.pixelSize(of: display.displayID) else { return [] }
+        let turned = relays[display.id]?.isTurned ?? false
+        return RelayConfig.scales.map { ($0, RelayConfig.size(for: pixels, turned: turned, scale: $0)) }
+    }
+
+    /// 화면을 쓸 방향(0, 90, 270)이나 크기를 바꾼다. 주지 않은 것은 그대로 둔다.
+    public func setRelay(rotation: Int? = nil, scale: Double? = nil, on display: Display) async {
+        let previous = relays[display.id]
+        var config = previous ?? RelayConfig(number: (relays.values.map(\.number).max() ?? 0) + 1)
+        if let rotation { config.rotation = rotation }
+        if let scale { config.scale = scale }
+        guard config != previous, config.isActive || previous != nil else { return }
+        // 그림을 옮겨 보여주려면 화면 기록 권한이 있어야 한다. 없으면 설정도 바꾸지 않는다.
+        if config.isActive, !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess()
+            message = Self.relayNeedsPermission
+            return
+        }
+        relays[display.id] = config
+        Self.save(relays, "relays")
+        message = nil
+        await refresh()
+    }
+
+    /// 그림을 보여주지 못했을 때 앱이 부른다. 화면을 원래대로 돌려놓고 이유를 알린다.
+    public func relayFailed(_ link: RelayLink, because reason: String) async {
+        guard relayLinks.contains(where: { $0.id == link.id }) else { return }
+        resetRelay(link.id)
+        await refresh()
+        message = reason
+    }
+
+    private static let relayNeedsPermission =
+        "방향이나 크기를 바꿔 보여주려면 시스템 설정 > 개인정보 보호 및 보안 > 화면 기록에서 DimSum을 허용한 뒤 앱을 다시 켜 주세요."
+
+    private func resetRelay(_ id: String) {
+        relays[id]?.rotation = 0
+        relays[id]?.scale = 1
+        Self.save(relays, "relays")
+    }
+
+    /// 설정과 연결된 화면에 맞춰 가상 화면을 만들거나 치운다.
+    private func syncRelays() async {
+        // 화면을 만드는 사이에 또 불리면, 하던 일을 마친 뒤에 한 번 더 맞춘다.
+        guard !isSyncingRelays else {
+            relaysNeedSync = true
+            return
+        }
+        isSyncingRelays = true
+        defer { isSyncingRelays = false }
+        var passes = 0
+        repeat {
+            relaysNeedSync = false
+            if await syncRelaysOnce() {
+                // 가상 화면이 생기거나 사라졌으므로 화면 목록을 다시 읽고 한 번 더 확인한다.
+                await readDisplays()
+                relaysNeedSync = true
+                if relayMovedScreen { layoutChangedByUser() }
+                relayMovedScreen = false
+            }
+            passes += 1
+        } while relaysNeedSync && passes < 5
+    }
+
+    /// 바뀐 것이 있으면 true.
+    private func syncRelaysOnce() async -> Bool {
+        var changed = false
+        for link in relayLinks {
+            let config = relays[link.id]
+            // 다시 연결된 화면은 번호가 달라지고, 모양을 바꾸면 가상 화면이 달라지므로 치우고 새로 만든다.
+            let isShown = displays.contains { $0.id == link.id && $0.displayID == link.target }
+            if let config, config.isActive, config.serial == link.serial, isShown {
+                if let index = relayLinks.firstIndex(of: link), link.rotation != config.rotation {
+                    relayLinks[index].rotation = config.rotation
+                }
+            } else {
+                await endRelay(link)
+                changed = true
+            }
+        }
+        for (id, config) in relays where config.isActive && !relayLinks.contains(where: { $0.id == id }) {
+            guard let target = displays.first(where: { $0.id == id }) else { continue }
+            guard CGPreflightScreenCaptureAccess() else {
+                message = Self.relayNeedsPermission
+                continue
+            }
+            do {
+                relayLinks.append(try await beginRelay(config, on: target))
+            } catch {
+                resetRelay(id)
+                message = error.localizedDescription
+            }
+            changed = true
+        }
+        return changed
+    }
+
+    private func beginRelay(_ config: RelayConfig, on target: Display) async throws -> RelayLink {
+        guard let pixels = DisplaySystem.pixelSize(of: target.displayID) else {
+            throw DisplayError(errorDescription: "\(target.name) 화면의 크기를 알 수 없습니다.")
+        }
+        let size = RelayConfig.size(for: pixels, turned: config.isTurned, scale: config.scale)
+        let screen = VirtualScreenConfig(
+            id: config.serial, name: "\(target.name) · DimSum", width: size.width, height: size.height,
+            hiDPI: true, isOn: true)
+        do {
+            try await screens.turnOn(screen) { source, before in
+                Self.relayPlacements(source: source, target: target.displayID, before: before)
+            }
+        } catch {
+            screens.turnOff(screen.id)
+            throw error
+        }
+        guard let source = screens.displayID(of: screen) else {
+            throw DisplayError(errorDescription: "가상 화면을 만들지 못했습니다.")
+        }
+        return RelayLink(
+            id: target.id, source: source, target: target.displayID, rotation: config.rotation, serial: config.serial)
+    }
+
+    /// 가상 화면이 생긴 뒤의 배치. `before`는 만들기 전의 배치다.
+    private static func relayPlacements(
+        source: CGDirectDisplayID, target: CGDirectDisplayID, before: [CGDirectDisplayID: Placement]
+    ) -> [CGDirectDisplayID: Placement] {
+        // 같은 조합을 쓴 적이 있으면 macOS가 그때의 배치를 되살린다. 보여줄 화면이 이미 비켜나 있으면 그대로 둔다.
+        let now = Dictionary(uniqueKeysWithValues: DisplaySystem.onlineDisplays().map { ($0, CGDisplayBounds($0)) })
+        if let frame = now[target],
+           RelayConfig.isTuckedAway(frame, among: now.filter { $0.key != target }.map(\.value)) {
+            return now.mapValues { Placement(x: Int($0.minX), y: Int($0.minY), mode: nil) }
+        }
+        // 처음이면 가상 화면을 보여줄 화면이 있던 자리에 놓고, 보여줄 화면은 모서리로 비켜 놓는다.
+        func frame(_ id: CGDirectDisplayID) -> CGRect {
+            CGRect(origin: CGPoint(x: before[id]?.x ?? 0, y: before[id]?.y ?? 0), size: CGDisplayBounds(id).size)
+        }
+        let others = before.keys.filter { $0 != target }.map(frame)
+        let size = CGDisplayBounds(source).size
+        let origin = RelayConfig.origin(for: size, replacing: frame(target), among: others)
+        let corner = RelayConfig.corner(
+            for: frame(target).size, beside: CGRect(origin: origin, size: size), among: others)
+        var placements = before
+        placements[source] = Placement(x: Int(origin.x), y: Int(origin.y), mode: nil)
+        placements[target] = Placement(x: Int(corner.x), y: Int(corner.y), mode: before[target]?.mode)
+        return placements
+    }
+
+    private func endRelay(_ link: RelayLink) async {
+        relayLinks.removeAll { $0.id == link.id }
+        let frames = Dictionary(uniqueKeysWithValues: DisplaySystem.onlineDisplays().map { ($0, CGDisplayBounds($0)) })
+        screens.turnOff(link.serial)
+        // 보여주던 화면이 아직 연결돼 있으면, 가상 화면이 사라진 뒤에 그 자리로 옮긴다.
+        guard let relay = frames[link.source], let target = frames[link.target] else { return }
+        for _ in 0..<30 where DisplaySystem.onlineDisplays().contains(link.source) {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+        let online = DisplaySystem.onlineDisplays()
+        guard online.contains(link.target), !online.contains(link.source) else { return }
+        let others = frames.filter { $0.key != link.source && $0.key != link.target && online.contains($0.key) }
+        let origin = RelayConfig.origin(for: target.size, replacing: relay, among: Array(others.values))
+        var placements = others.mapValues { Placement(x: Int($0.minX), y: Int($0.minY), mode: nil) }
+        placements[link.target] = Placement(x: Int(origin.x), y: Int(origin.y), mode: nil)
+        // macOS가 거부하면 macOS가 정한 배치를 그대로 둔다.
+        if (try? DisplaySystem.apply(placements)) != nil { relayMovedScreen = true }
     }
 
     // MARK: 저장

@@ -22,7 +22,11 @@ public final class VirtualScreens {
 
     public func displayID(of config: VirtualScreenConfig) -> CGDirectDisplayID? { active[config.id]?.displayID }
 
-    public func turnOn(_ config: VirtualScreenConfig) async throws {
+    /// `placing`은 새 화면의 번호와 만들기 전의 배치를 받아 새 배치를 정한다. 없으면 새 화면을 맨 오른쪽에 둔다.
+    public func turnOn(
+        _ config: VirtualScreenConfig,
+        placing: ((CGDirectDisplayID, [CGDirectDisplayID: Placement]) -> [CGDirectDisplayID: Placement])? = nil
+    ) async throws {
         guard active[config.id] == nil else { return }
         let before = Dictionary(
             uniqueKeysWithValues: DisplaySystem.onlineDisplays().map { ($0, DisplaySystem.placement(of: $0)) })
@@ -40,7 +44,7 @@ public final class VirtualScreens {
         // macOS는 새 화면을 기존 모니터 사이에 끼워 넣기도 한다. 원래 배치를 지키고 새 화면은 맨 오른쪽에 둔다.
         var placements = before
         placements[display.displayID] = Placement(x: Int(edge), y: 0, mode: nil)
-        try DisplaySystem.apply(placements)
+        try DisplaySystem.apply(placing?(display.displayID, before) ?? placements)
     }
 
     public func turnOff(_ id: UInt32) {

@@ -89,7 +89,7 @@ final class PictureInPicture: NSObject, NSWindowDelegate, SCStreamDelegate {
     }
 }
 
-private final class FrameOutput: NSObject, SCStreamOutput, @unchecked Sendable {
+final class FrameOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     let layer = AVSampleBufferDisplayLayer()
     let queue = DispatchQueue(label: "pip.frames", qos: .userInteractive)
 

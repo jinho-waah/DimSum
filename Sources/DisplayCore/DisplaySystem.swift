@@ -77,6 +77,11 @@ public enum DisplaySystem {
         CGDisplayCopyDisplayMode(display).map(ScreenMode.init)
     }
 
+    /// 지금 쓰는 화면 모드의 픽셀 수.
+    public static func pixelSize(of display: CGDirectDisplayID) -> CGSize? {
+        CGDisplayCopyDisplayMode(display).map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) }
+    }
+
     public static func setMode(_ mode: ScreenMode, of display: CGDirectDisplayID, permanently: Bool) throws {
         try configure(permanently ? .permanently : .forSession) { try setMode(mode, of: display, in: $0) }
     }

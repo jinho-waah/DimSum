@@ -10,6 +10,10 @@ struct DetailSection: View {
         Fold(title: "세부 설정", id: detail.display.id) {
             VStack(alignment: .leading, spacing: 7) {
                 ScreenControls(app: app, detail: detail)
+                if detail.kind == .virtualDevice {
+                    Divider()
+                    RelayControls(app: app, display: detail.display)
+                }
                 Divider()
                 HardwareControls(detail: detail)
                 Divider()
@@ -107,6 +111,39 @@ private struct ScreenControls: View {
     private var sizes: [ScreenMode.Size] {
         var seen = Set<ScreenMode.Size>()
         return detail.modes.map(\.size).filter { seen.insert($0).inserted }
+    }
+}
+
+/// iPad처럼 스스로 돌리거나 크기를 바꾸지 못하는 화면을 다른 방향과 크기로 쓴다.
+private struct RelayControls: View {
+    @ObservedObject var app: AppModel
+    let display: Display
+
+    var body: some View {
+        let rotation = app.relayRotation(of: display)
+        Choice("방향", selection: Binding(get: { rotation }, set: { turn in
+            Task { await app.setRelay(rotation: turn, on: display) }
+        })) {
+            Text("가로").tag(0)
+            Text("세로 · 왼쪽으로 돌려 세움").tag(90)
+            Text("세로 · 오른쪽으로 돌려 세움").tag(270)
+        }
+        Choice("크기", selection: Binding(get: { app.relayScale(of: display) }, set: { scale in
+            Task { await app.setRelay(scale: scale, on: display) }
+        })) {
+            ForEach(app.relaySizes(for: display), id: \.scale) { option in
+                Text(title(of: option.size, isSharp: option.scale == 1, isTurned: rotation != 0)).tag(option.scale)
+            }
+        }
+        Text("방향이나 크기를 바꾸면 그 모양의 화면을 새로 만들어 이 화면에 옮겨 보여줍니다. 그동안 이 화면에서는 터치와 Apple Pencil을 쓸 수 없고, 이 화면에 있던 창은 가려지니 먼저 다른 화면으로 옮겨 두세요. 화면 기록 권한이 필요합니다.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func title(of size: ScreenMode.Size, isSharp: Bool, isTurned: Bool) -> String {
+        if isSharp, !isTurned { return "원래 크기" }
+        return "\(String(size.width)) × \(String(size.height))" + (isSharp ? " · 또렷함" : "")
     }
 }
 

@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var subscription: AnyCancellable?
     private var trialSubscription: AnyCancellable?
+    private var relaySubscription: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -40,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] isTrying in
                 if isTrying { self?.showPanel() }
             }
+
+        relaySubscription = app.$relayLinks.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] links in
+            RelayWindow.sync(links) { link, reason in Task { await self?.app.relayFailed(link, because: reason) } }
+        }
 
         for (code, key, name) in [(kVK_UpArrow, MediaKey.brightnessUp, "⌃⌥⌘↑"), (kVK_DownArrow, .brightnessDown, "⌃⌥⌘↓")] {
             let id = HotKeys.shared.register(code, modifiers: HotKeys.controlOptionCommand) { [weak self] in self?.handle(key) }
