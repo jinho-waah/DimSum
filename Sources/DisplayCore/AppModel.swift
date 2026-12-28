@@ -30,6 +30,7 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var presets: [Preset]
     @Published public private(set) var virtualConfigs: [VirtualScreenConfig]
     @Published public private(set) var protectsLayout: Bool
+    @Published private var layouts: LayoutMemory
     /// 모니터별 주사율 상한. 0은 사용자가 제한하지 않기로 고른 것이고, 없으면 자동 설정을 따른다.
     @Published private var refreshLimits: [String: Int]
     /// 120Hz가 넘는 모니터를 연결하면 120Hz로 제한할지.
@@ -60,6 +61,7 @@ public final class AppModel: ObservableObject {
         originalResolutionFiles = Self.load("originalResolutionFiles") ?? [:]
         limitsAutomatically = UserDefaults.standard.object(forKey: "limitsAutomatically") as? Bool ?? true
         protectsLayout = UserDefaults.standard.bool(forKey: "protectsLayout")
+        layouts = Self.load("layouts") ?? LayoutMemory(carryingOver: Self.load("layout"))
     }
 
     public func start() async {
@@ -455,7 +457,7 @@ public final class AppModel: ObservableObject {
     public func applyPreset(_ preset: Preset) async {
         do {
             try place(preset.states.mapValues(\.placement))
-            if protectsLayout { saveLayout() }
+            layoutChangedByUser()
             for display in displays {
                 guard let state = preset.states[display.id] else { continue }
                 try await controller.setImage(state.image, of: display)
@@ -479,16 +481,21 @@ public final class AppModel: ObservableObject {
         if on { saveLayout() }
     }
 
-    /// 저장해 둔 것과 같은 모니터들이 연결돼 있는데 배치가 달라졌으면 되돌린다.
+    /// 지금 연결된 화면 조합의 배치를 기억하고 있는지. 기억한 조합만 보호한다.
+    public var remembersLayout: Bool { layouts.layout(for: displays.map(\.id)) != nil }
+
+    /// 지금 연결된 화면 조합의 배치를 기억한다. 다른 조합의 기억은 그대로 둔다.
+    public func rememberLayout() { saveLayout() }
+
+    /// 지금 연결된 화면 조합의 배치를 기억해 두었는데 달라졌으면 되돌린다.
     public func checkLayout() {
         guardTask?.cancel()
         guard protectsLayout else { return }
         guardTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled, let self, self.trial == nil, self.protectsLayout,
-                  let saved: [String: Placement] = Self.load("layout"),
                   let current = try? await self.controller.displays(),
-                  Set(current.map(\.id)) == Set(saved.keys),
+                  let saved = self.layouts.layout(for: current.map(\.id)),
                   current.contains(where: { DisplaySystem.placement(of: $0.displayID) != saved[$0.id] })
             else { return }
             // 다른 앱과 서로 되돌리기를 반복하지 않도록 1분에 세 번까지만 시도한다.
@@ -503,12 +510,14 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private func layoutChangedByUser() { if protectsLayout { saveLayout() } }
+    /// 앱에서 바꾼 것은 되돌릴 대상이 아니므로 기억해 둔 배치에 반영한다.
+    private func layoutChangedByUser() { if protectsLayout, remembersLayout { saveLayout() } }
 
     private func saveLayout() {
-        Self.save(Dictionary(uniqueKeysWithValues: displays.map {
+        layouts.remember(Dictionary(uniqueKeysWithValues: displays.map {
             ($0.id, DisplaySystem.placement(of: $0.displayID))
-        }), "layout")
+        }))
+        Self.save(layouts, "layouts")
     }
 
     private func place(_ placements: [String: Placement]) throws {

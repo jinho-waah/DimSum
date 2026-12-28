@@ -89,7 +89,19 @@ struct SettingsSection: View {
                     get: { app.limitsAutomatically }, set: { on in Task { await app.setLimitsAutomatically(on) } }))
                 Toggle("모니터 배치 보호", isOn: Binding(
                     get: { app.protectsLayout }, set: { app.setProtectsLayout($0) }))
-                Text("켜는 순간의 위치와 해상도를 기억했다가, 바뀌면 되돌립니다.").font(.caption).foregroundStyle(.secondary)
+                if app.protectsLayout, !app.remembersLayout {
+                    HStack {
+                        Text("지금 연결된 화면 조합은 아직 기억하지 않았습니다.")
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("지금 배치 기억") { app.rememberLayout() }.controlSize(.small)
+                    }
+                }
+                Text("연결된 화면 조합마다 위치와 해상도를 따로 기억했다가, 바뀌면 되돌립니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
