@@ -17,6 +17,14 @@ public final class BrightnessModel: ObservableObject {
     private var writing: Set<String> = []
     private var failures: [String: String] = [:]
     private var refreshID = 0
+    /// 키보드의 밝기 키를 누르면 macOS가 직접 바꾸는 화면.
+    private var leaders: Set<String> = []
+    private var following: Task<Void, Never>?
+    private var followsUntil = Date.distantPast
+
+    /// 밝기 키를 뗀 뒤에도 macOS가 밝기를 마저 옮길 시간을 두고 따라간다.
+    var followDuration: TimeInterval = 0.6
+    var followInterval: Duration = .milliseconds(50)
 
     public init(client: any BrightnessControlling = DisplayController()) {
         self.client = client
@@ -32,13 +40,16 @@ public final class BrightnessModel: ObservableObject {
         let id = refreshID
         do {
             var loaded: [Item] = []
+            var led: Set<String> = []
             for display in DisplayLayout.leftToRight(
                 try await client.displays().filter { !$0.isVirtual }, bounds: CGDisplayBounds) {
                 loaded.append(Item(display: display, value: try await client.brightness(of: display)))
+                if await client.followsSystemKeys(display) { led.insert(display.id) }
             }
             // 읽는 사이에 새로 고침이 또 시작됐거나 사용자가 값을 바꿨다면 옛 값으로 덮어쓰지 않는다.
             guard id == refreshID, writing.isEmpty else { return }
             if items != loaded { items = loaded }
+            leaders = led
             failures = [:]
             errorMessage = nil
         } catch {
@@ -70,6 +81,29 @@ public final class BrightnessModel: ObservableObject {
     public func step(up: Bool) {
         guard let overall else { return }
         setAll(Brightness.stepped(from: overall, up: up))
+    }
+
+    /// 키보드의 전용 밝기 키가 눌렸을 때 부른다. 그 키는 macOS가 내장 화면에 직접 적용하므로,
+    /// 여기서 또 바꾸면 두 번 어두워진다. 대신 macOS가 바꾼 값을 읽어 나머지 화면을 거기에 맞춘다.
+    /// macOS가 직접 바꾸는 화면이 없으면 false를 돌려주고 아무것도 하지 않는다.
+    public func followSystem() -> Bool {
+        guard let leader = items.first(where: { leaders.contains($0.id) })?.display else { return false }
+        followsUntil = Date().addingTimeInterval(followDuration)
+        guard following == nil else { return true }
+        following = Task { [weak self] in
+            while let self, Date() < self.followsUntil {
+                try? await Task.sleep(for: self.followInterval)
+                if let value = try? await self.client.brightness(of: leader) { self.adopt(value, from: leader.id) }
+            }
+            self?.following = nil
+        }
+        return true
+    }
+
+    private func adopt(_ value: Double, from leader: String) {
+        guard let index = items.firstIndex(where: { $0.id == leader }), items[index].value != value else { return }
+        items[index].value = value
+        set(value, for: Set(items.map(\.id)).subtracting(leaders))
     }
 
     /// 슬라이더를 끄는 동안 쌓인 중간값은 버리고 항상 마지막 값만 보낸다.

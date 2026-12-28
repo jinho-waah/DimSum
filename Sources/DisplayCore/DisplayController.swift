@@ -38,6 +38,8 @@ public actor DisplayController: BrightnessControlling {
         try await device(display).setBrightness(value)
     }
 
+    public func followsSystemKeys(_ display: Display) async -> Bool { devices[display.id]?.backlight != nil }
+
     public func read(_ control: HardwareControl, of display: Display) async throws -> HardwareValue? {
         try await device(display).read(control)
     }
@@ -75,6 +77,11 @@ private final class DisplayDevice: @unchecked Sendable {
     private let softwareKey: String
     private let imageKey: String
     private let inputsKey: String
+    /// 내장 화면이면 macOS의 실제 밝기를 쓴다.
+    let backlight: Backlight?
+    /// 감마 테이블이 먹지 않는 화면이라 검은 막으로 덮어 어둡게 하는지.
+    private let usesShade: Bool
+    private var level = 1.0
     private var port: MonitorPort?
     private var dimmer: ScreenDimmer
     /// DDC를 지원하지 않으면 nil이고, 이때는 화면 신호만으로 밝기를 조절한다.
@@ -91,10 +98,19 @@ private final class DisplayDevice: @unchecked Sendable {
         if let data = UserDefaults.standard.data(forKey: imageKey),
            let saved = try? JSONDecoder().decode(ImageAdjustments.self, from: data) { image = saved }
         dimmer = ScreenDimmer(displayID: display.displayID)
+        let kind = DisplaySystem.kind(of: display.displayID)
+        backlight = kind == .builtIn ? Backlight(displayID: display.displayID) : nil
+        usesShade = kind == .virtualDevice
     }
 
     func brightness() async throws -> Double {
         try await perform { [self] in
+            if let backlight {
+                // 예전에 화면 신호로 어둡게 해 둔 것이 남아 있으면 푼다. 색 조정은 그대로 입힌다.
+                try dim(to: 1)
+                level = backlight.value ?? level
+                return level
+            }
             hardware = withPort { $0.read(HardwareControl.brightness.rawValue) }
             let saved = UserDefaults.standard.object(forKey: softwareKey) as? Double ?? 1
             guard let hardware else {
@@ -112,6 +128,13 @@ private final class DisplayDevice: @unchecked Sendable {
 
     func setBrightness(_ value: Double) async throws {
         try await perform { [self] in
+            if let backlight {
+                guard backlight.set(value) else {
+                    throw DisplayError(errorDescription: "\(name) 화면의 밝기를 바꾸지 못했습니다.")
+                }
+                level = value
+                return
+            }
             guard let maximum = hardware?.maximum else {
                 try dim(to: value)
                 return
@@ -165,7 +188,10 @@ private final class DisplayDevice: @unchecked Sendable {
     }
 
     private func dim(to factor: Double) throws {
-        guard dimmer.apply(dim: factor, image: image) else {
+        if usesShade {
+            let id = displayID
+            Task { @MainActor in ScreenShade.shared.set(dim: factor, on: id) }
+        } else if !dimmer.apply(dim: factor, image: image) {
             throw DisplayError(errorDescription: "\(name) 화면 신호를 조정하지 못했습니다.")
         }
         UserDefaults.standard.set(factor, forKey: softwareKey)

@@ -8,7 +8,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let app = AppModel()
     private let hud = HUD()
-    private lazy var keys = MediaKeys { [weak self] in self?.handle($0) }
+    private lazy var keys = MediaKeys { [weak self] in self?.handle($0, systemActsToo: $1) }
     private var model: BrightnessModel { app.brightness }
     private let panelState = PanelState()
     private lazy var panel = PanelWindow(state: panelState) {
@@ -73,9 +73,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) { app.restoreConnections() }
 
-    private func handle(_ key: MediaKey) {
+    private func handle(_ key: MediaKey, systemActsToo: Bool = false) {
         switch key {
         case .brightnessUp, .brightnessDown:
+            // 전용 밝기 키는 macOS가 내장 화면에 직접 적용하고 표시도 띄운다. 그때는 따라가기만 한다.
+            if systemActsToo, model.followSystem() { return }
             model.step(up: key == .brightnessUp)
             if let value = model.overall { hud.show("sun.max.fill", value) }
         case .volumeUp, .volumeDown:

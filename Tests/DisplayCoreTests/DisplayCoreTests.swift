@@ -142,14 +142,62 @@ final class DisplayCoreTests: XCTestCase {
         let shown = Dictionary(uniqueKeysWithValues: model.items.map { ($0.id, $0.value) })
         XCTAssertEqual(shown, ["1": 0.8, "2": 0.3, "3": 0.3])
     }
+
+    @MainActor
+    func testBrightnessKeyFollowsTheBuiltInScreenInsteadOfDimmingTwice() async throws {
+        let client = FakeClient(builtIn: "1")
+        let model = BrightnessModel(client: client)
+        (model.followDuration, model.followInterval) = (0.15, .milliseconds(10))
+        await model.refresh()
+        // 밝기 키를 누르고 있어 macOS가 내장 화면을 두 단계 내리는 상황.
+        await client.systemSets("1", to: 0.7375)
+        XCTAssertTrue(model.followSystem())
+        try await Task.sleep(for: .milliseconds(60))
+        await client.systemSets("1", to: 0.675)
+        XCTAssertTrue(model.followSystem())
+        try await Task.sleep(for: .milliseconds(400))
+        var values = await client.values
+        XCTAssertEqual(values, ["1": 0.675, "2": 0.675, "3": 0.675])
+        XCTAssertEqual(Set(model.items.map(\.value)), [0.675])
+
+        // 따라가기가 끝난 뒤 다시 눌러도 따라가고, 다른 화면은 하한 아래로 내려가지 않는다.
+        await client.systemSets("1", to: 0)
+        XCTAssertTrue(model.followSystem())
+        try await Task.sleep(for: .milliseconds(400))
+        values = await client.values
+        XCTAssertEqual(values, ["1": 0, "2": 0.1, "3": 0.1])
+        let written = await client.written
+        XCTAssertEqual(written, ["2", "3"], "macOS가 바꾼 화면에는 다시 쓰지 않는다")
+    }
+
+    @MainActor
+    func testBrightnessKeyIsHandledHereWhenNoScreenFollowsTheSystem() async throws {
+        let client = FakeClient()
+        let model = BrightnessModel(client: client)
+        await model.refresh()
+        XCTAssertFalse(model.followSystem())
+        try await Task.sleep(for: .milliseconds(100))
+        let writes = await client.writes
+        XCTAssertEqual(writes, 0)
+    }
 }
 
 private actor FakeClient: BrightnessControlling {
     var values: [String: Double] = ["1": 0.8, "2": 0.8, "3": 0.8]
     var writes = 0
+    var written: Set<String> = []
     let failing: String?
+    let builtIn: String?
 
-    init(failing: String? = nil) { self.failing = failing }
+    init(failing: String? = nil, builtIn: String? = nil) {
+        self.failing = failing
+        self.builtIn = builtIn
+    }
+
+    func followsSystemKeys(_ display: Display) -> Bool { display.id == builtIn }
+
+    /// macOS가 밝기 키를 받아 직접 바꾼 것을 흉내 낸다.
+    func systemSets(_ id: String, to value: Double) { values[id] = value }
 
     func displays() -> [Display] {
         ["1", "2", "3"].map { Display(id: $0, displayID: UInt32($0)!, name: "U27G4") }
@@ -159,6 +207,7 @@ private actor FakeClient: BrightnessControlling {
 
     func setBrightness(_ value: Double, of display: Display) async throws {
         writes += 1
+        written.insert(display.id)
         // 실패가 먼저 끝나고 다른 모니터의 성공이 나중에 오는 순서를 재현한다.
         if display.id == failing { throw DisplayError(errorDescription: "응답 없음") }
         try await Task.sleep(for: .milliseconds(10))

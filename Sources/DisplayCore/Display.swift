@@ -22,6 +22,12 @@ public protocol BrightnessControlling: Sendable {
     func displays() async throws -> [Display]
     func brightness(of display: Display) async throws -> Double
     func setBrightness(_ value: Double, of display: Display) async throws
+    /// 키보드의 밝기 키를 누르면 macOS가 직접 밝기를 바꾸는 화면인지.
+    func followsSystemKeys(_ display: Display) async -> Bool
+}
+
+extension BrightnessControlling {
+    public func followsSystemKeys(_ display: Display) async -> Bool { false }
 }
 
 public enum Brightness {

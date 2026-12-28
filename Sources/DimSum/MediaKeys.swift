@@ -15,13 +15,14 @@ final class MediaKeys: ObservableObject {
 
     private static let dedicatedKey = "hasBrightnessKeys"
 
-    private let action: (MediaKey) -> Void
+    /// 두 번째 값은 macOS도 같은 키를 직접 처리하는지다. 전용 밝기 키가 그렇다.
+    private let action: (MediaKey, Bool) -> Void
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var waiting: Task<Void, Never>?
     private var functionKeys: [UInt32] = []
 
-    init(action: @escaping (MediaKey) -> Void) { self.action = action }
+    init(action: @escaping (MediaKey, Bool) -> Void) { self.action = action }
 
     func setOn(_ on: Bool) {
         isOn = on
@@ -33,7 +34,7 @@ final class MediaKeys: ObservableObject {
         guard isOn, tap == nil else { return }
         if functionKeys.isEmpty, !UserDefaults.standard.bool(forKey: Self.dedicatedKey) {
             functionKeys = [(kVK_F1, MediaKey.brightnessDown), (kVK_F2, .brightnessUp)].compactMap { code, key in
-                HotKeys.shared.register(code, modifiers: 0) { [weak self] in self?.action(key) }
+                HotKeys.shared.register(code, modifiers: 0) { [weak self] in self?.action(key, false) }
             }
         }
         needsPermission = !CGPreflightListenEventAccess()
@@ -101,7 +102,7 @@ final class MediaKeys: ObservableObject {
             // 소리가 스피커나 헤드폰으로 나갈 때는 macOS의 음량 조절에 맡긴다.
             guard Self.soundGoesToMonitor else { return }
         }
-        action(key)
+        action(key, true)
     }
 
     private static var soundGoesToMonitor: Bool {

@@ -30,18 +30,39 @@ public struct Placement: Equatable, Codable, Sendable {
     public var mode: ScreenMode?
 }
 
+/// 화면의 종류. 밝기를 조절하는 방법이 종류마다 다르다.
+public enum ScreenKind: Sendable {
+    /// Mac에 달린 화면.
+    case builtIn
+    /// macOS가 가상 장치로 다루는 화면. 사이드카로 연결한 iPad와 AirPlay 화면이 여기에 든다.
+    case virtualDevice
+    /// 케이블로 연결한 모니터.
+    case external
+}
+
 /// macOS의 화면 구성을 읽고 바꾼다.
 public enum DisplaySystem {
     private typealias Rotate = @convention(c) (CGDirectDisplayID, Int) -> Int32
     private typealias Query = @convention(c) (CGDirectDisplayID) -> Bool
     private typealias SetHDR = @convention(c) (CGDirectDisplayID, Bool, Int32, Int32) -> Int32
     private typealias Enable = @convention(c) (CGDisplayConfigRef, CGDirectDisplayID, Bool) -> CGError
+    private typealias Info = @convention(c) (CGDirectDisplayID) -> Unmanaged<CFDictionary>?
 
     private static let rotate: Rotate? = PrivateSymbol.find("SLSSetDisplayRotation")
     private static let hdrSupported: Query? = PrivateSymbol.find("SLSDisplaySupportsHDRMode")
     private static let hdrEnabled: Query? = PrivateSymbol.find("SLSDisplayIsHDRModeEnabled")
     private static let setHDR: SetHDR? = PrivateSymbol.find("SLSDisplaySetHDRModeEnabled")
     private static let enable: Enable? = PrivateSymbol.find("SLSConfigureDisplayEnabled")
+    private static let info: Info? = PrivateSymbol.find("CoreDisplay_DisplayCreateInfoDictionary")
+
+    // MARK: 종류
+
+    public static func kind(of display: CGDirectDisplayID) -> ScreenKind {
+        if CGDisplayIsBuiltin(display) != 0 { return .builtIn }
+        let values = info?(display)?.takeRetainedValue() as? [String: Any]
+        let isVirtual = ["kCGDisplayIsVirtualDevice", "kCGDisplayIsAirPlay"].contains { values?[$0] as? Bool == true }
+        return isVirtual ? .virtualDevice : .external
+    }
 
     // MARK: 모드
 
@@ -195,6 +216,7 @@ enum PrivateSymbol {
         "/System/Library/Frameworks/IOKit.framework/IOKit",
         "/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay",
         "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+        "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices",
     ].compactMap { (path: String) in dlopen(path, RTLD_NOW) }
 
     static func find<T>(_ name: String) -> T? {
