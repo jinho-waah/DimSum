@@ -45,13 +45,20 @@ struct Backlight {
     /// 부르는 스레드는 정해져 있지 않다. 전에 지켜보던 것은 그만둔다.
     func onChange(_ changed: @escaping @Sendable () -> Void) {
         guard let watch = Self.watch, let unwatch = Self.unwatch else { return }
-        let old = Self.watched.withLock { watched in
-            defer { watched = (displayID, changed) }
+        if let old = Self.remember(displayID, changed) { _ = unwatch(old, Self.observer) }
+        _ = watch(displayID, Self.observer) { _, _, _, _, _ in Backlight.signal() }
+    }
+
+    /// 지켜볼 화면을 바꾸고, 전에 지켜보던 화면을 돌려준다.
+    static func remember(_ id: CGDirectDisplayID, _ changed: @escaping @Sendable () -> Void) -> CGDirectDisplayID? {
+        watched.withLock { watched in
+            defer { watched = (id, changed) }
             return watched?.id
         }
-        if let old { _ = unwatch(old, Self.observer) }
-        _ = watch(displayID, Self.observer) { _, _, _, _, _ in Backlight.watched.withLock { $0?.changed }?() }
     }
+
+    /// macOS가 밝기가 바뀌었다고 알려 올 때마다 불린다.
+    static func signal() { watched.withLock { $0?.changed }?() }
 
     func set(_ value: Double) -> Bool {
         guard let set = Self.set, set(displayID, Float(min(max(value, 0), 1))) == 0 else { return false }
