@@ -19,8 +19,17 @@ struct Backlight {
 
     private static let watch: Watch? = PrivateSymbol.find("DisplayServicesRegisterForBrightnessChangeNotifications")
     private static let unwatch: Unwatch? = PrivateSymbol.find("DisplayServicesUnregisterForBrightnessChangeNotifications")
+    /// 지켜보는 화면과 밝기가 바뀌면 부를 함수. 함수를 잠금 안에 그대로 넣으면 잠금을 쓸 때마다 한 겹씩
+    /// 더 감싸여, 며칠 뒤 다시 등록할 때 한꺼번에 풀리며 스택이 넘친다. 클래스에 담으면 참조만 오간다.
+    private final class Watcher: Sendable {
+        let id: CGDirectDisplayID
+        let changed: @Sendable () -> Void
+
+        init(id: CGDirectDisplayID, changed: @escaping @Sendable () -> Void) { (self.id, self.changed) = (id, changed) }
+    }
+
     /// 지금 지켜보는 화면. 내장 화면은 하나뿐이다.
-    private static let watched = OSAllocatedUnfairLock<(id: CGDirectDisplayID, changed: @Sendable () -> Void)?>(initialState: nil)
+    private static let watched = OSAllocatedUnfairLock<Watcher?>(initialState: nil)
 
     /// 등록한 것을 풀 때 알아보는 표시.
     private static let observer = UnsafeRawPointer(bitPattern: 1)
@@ -51,14 +60,15 @@ struct Backlight {
 
     /// 지켜볼 화면을 바꾸고, 전에 지켜보던 화면을 돌려준다.
     static func remember(_ id: CGDirectDisplayID, _ changed: @escaping @Sendable () -> Void) -> CGDirectDisplayID? {
-        watched.withLock { watched in
-            defer { watched = (id, changed) }
+        let new = Watcher(id: id, changed: changed)
+        return watched.withLock { watched in
+            defer { watched = new }
             return watched?.id
         }
     }
 
     /// macOS가 밝기가 바뀌었다고 알려 올 때마다 불린다.
-    static func signal() { watched.withLock { $0?.changed }?() }
+    static func signal() { watched.withLock { $0 }?.changed() }
 
     func set(_ value: Double) -> Bool {
         guard let set = Self.set, set(displayID, Float(min(max(value, 0), 1))) == 0 else { return false }

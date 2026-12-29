@@ -117,7 +117,7 @@ final class DisplayCoreTests: XCTestCase {
     @MainActor
     func testFastDragSkipsIntermediateValuesAndEndsOnLast() async throws {
         let client = FakeClient()
-        let model = BrightnessModel(client: client)
+        let model = BrightnessModel(client: client, bounds: sideBySide([1, 2, 3]))
         await model.refresh()
         for tick in 0...40 {
             model.setAll(0.75 - Double(tick) * 0.0075)
@@ -134,7 +134,7 @@ final class DisplayCoreTests: XCTestCase {
     @MainActor
     func testOneFailedDisplayStaysVisibleAndShowsRealValue() async throws {
         let client = FakeClient(failing: "1")
-        let model = BrightnessModel(client: client)
+        let model = BrightnessModel(client: client, bounds: sideBySide([1, 2, 3]))
         await model.refresh()
         model.setAll(0.3)
         try await Task.sleep(for: .milliseconds(200))
@@ -146,7 +146,7 @@ final class DisplayCoreTests: XCTestCase {
     @MainActor
     func testBrightnessKeyFollowsTheBuiltInScreenInsteadOfDimmingTwice() async throws {
         let client = FakeClient(builtIn: "1")
-        let model = BrightnessModel(client: client)
+        let model = BrightnessModel(client: client, bounds: sideBySide([1, 2, 3]))
         (model.followDuration, model.followInterval) = (0.15, .milliseconds(10))
         await model.refresh()
         // 밝기 키를 누르고 있어 macOS가 내장 화면을 두 단계 내리는 상황.
@@ -173,7 +173,7 @@ final class DisplayCoreTests: XCTestCase {
     @MainActor
     func testBrightnessKeyIsHandledHereWhenNoScreenFollowsTheSystem() async throws {
         let client = FakeClient()
-        let model = BrightnessModel(client: client)
+        let model = BrightnessModel(client: client, bounds: sideBySide([1, 2, 3]))
         await model.refresh()
         XCTAssertFalse(model.followSystem())
         try await Task.sleep(for: .milliseconds(100))
@@ -184,7 +184,7 @@ final class DisplayCoreTests: XCTestCase {
     @MainActor
     func testBrightnessChangedOutsideIsShownWithoutTouchingOtherScreens() async throws {
         let client = FakeClient(builtIn: "1")
-        let model = BrightnessModel(client: client)
+        let model = BrightnessModel(client: client, bounds: sideBySide([1, 2, 3]))
         await model.refresh()
         // 자동 밝기가 서서히 어둡게 하는 상황.
         for value in [0.75, 0.7, 0.65, 0.6] {
@@ -199,7 +199,7 @@ final class DisplayCoreTests: XCTestCase {
     @MainActor
     func testKeyStillMovesOtherScreensWhenTheChangeIsSeenFirst() async throws {
         let client = FakeClient(builtIn: "1")
-        let model = BrightnessModel(client: client)
+        let model = BrightnessModel(client: client, bounds: sideBySide([1, 2, 3]))
         (model.followDuration, model.followInterval) = (0.15, .milliseconds(10))
         await model.refresh()
         await client.systemSets("1", to: 0.7375)
@@ -212,7 +212,7 @@ final class DisplayCoreTests: XCTestCase {
     func testNumberDoesNotJumpBackWhileChangingItHere() async throws {
         // 쓴 뒤 잠깐은 옛 값이 읽히고, 이 앱이 쓴 것도 밖에서 바뀐 것처럼 신호로 돌아온다.
         let client = FakeClient(builtIn: "1", lag: .milliseconds(150))
-        let model = BrightnessModel(client: client)
+        let model = BrightnessModel(client: client, bounds: sideBySide([1, 2, 3]))
         await model.refresh()
         var shown: [Double] = []
         let watching = model.$items.sink { shown.append($0[0].value) }
@@ -232,29 +232,38 @@ final class DisplayCoreTests: XCTestCase {
 
     @MainActor
     func testOutsideChangesAreFollowedAfterSleepAndReplug() async throws {
-        let client = FakeClient(builtIn: "1")
-        let model = BrightnessModel(client: client)
-        await model.refresh()
-        // 덮개를 닫아 내장 화면이 사라지고, 등록해 둔 것도 끊긴다.
-        await client.unplugBuiltIn()
-        await model.refresh()
-        XCTAssertEqual(model.items.map(\.id), ["2", "3"])
-        await client.plugBuiltIn()
-        await model.refresh()
-        await client.systemSets("1", to: 0.35)
-        try await wait { model.items.map(\.value) == [0.35, 0.8, 0.8] }
+        // 내장 화면이 왼쪽, 가운데, 오른쪽 어디에 있어도 같다. [1, 3, 2]는 맥미니의 실제 배치다.
+        for order in [[1, 2, 3], [1, 3, 2], [3, 1, 2], [3, 2, 1]] as [[CGDirectDisplayID]] {
+            let client = FakeClient(builtIn: "1")
+            let model = BrightnessModel(client: client, bounds: sideBySide(order))
+            await model.refresh()
+            XCTAssertEqual(model.items.map(\.id), order.map(String.init))
+            // 덮개를 닫아 내장 화면이 사라지고, 등록해 둔 것도 끊긴다.
+            await client.unplugBuiltIn()
+            await model.refresh()
+            XCTAssertEqual(model.items.map(\.id), order.filter { $0 != 1 }.map(String.init))
+            await client.plugBuiltIn()
+            await model.refresh()
+            await client.systemSets("1", to: 0.35)
+            try await wait { model.items.map(\.value) == order.map { $0 == 1 ? 0.35 : 0.8 } }
+        }
     }
 
     @MainActor
     func testChangeDuringRefreshIsNotLost() async throws {
         let client = FakeClient(builtIn: "1", slowRead: "3")
-        let model = BrightnessModel(client: client)
+        let model = BrightnessModel(client: client, bounds: sideBySide([1, 2, 3]))
         async let refreshed: Void = model.refresh()
         // 내장 화면은 이미 읽었고 느린 모니터를 읽는 중이다.
         try await Task.sleep(for: .milliseconds(100))
         await client.systemSets("1", to: 0.42)
         await refreshed
         try await wait { model.items.first?.value == 0.42 }
+    }
+
+    /// 이 Mac에 실제로 달린 모니터의 배치가 시험에 섞이지 않게, 왼쪽부터 이 순서로 놓인 것으로 친다.
+    private func sideBySide(_ order: [CGDirectDisplayID]) -> (CGDirectDisplayID) -> CGRect {
+        { id in CGRect(x: 1920 * (order.firstIndex(of: id) ?? 0) - 1080, y: 0, width: 1920, height: 1080) }
     }
 
     /// 밖에서 바뀐 밝기는 1초 안에 보여야 한다.

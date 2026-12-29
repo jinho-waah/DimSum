@@ -13,6 +13,7 @@ public final class BrightnessModel: ObservableObject {
     @Published public private(set) var errorMessage: String?
 
     private let client: any BrightnessControlling
+    private let bounds: (CGDirectDisplayID) -> CGRect
     private var pending: [String: Double] = [:]
     private var writing: Set<String> = []
     private var failures: [String: String] = [:]
@@ -37,8 +38,12 @@ public final class BrightnessModel: ObservableObject {
     /// 밝기가 서서히 바뀌는 동안 다시 읽는 간격.
     var signalInterval: Duration = .milliseconds(100)
 
-    public init(client: any BrightnessControlling = DisplayController()) {
+    public init(
+        client: any BrightnessControlling = DisplayController(),
+        bounds: @escaping (CGDirectDisplayID) -> CGRect = CGDisplayBounds
+    ) {
         self.client = client
+        self.bounds = bounds
     }
 
     /// 전체 슬라이더에 표시할 값. 모니터마다 다르면 평균을 보여준다.
@@ -54,7 +59,7 @@ public final class BrightnessModel: ObservableObject {
             var loaded: [Item] = []
             var led: Set<String> = []
             for display in DisplayLayout.leftToRight(
-                try await client.displays().filter { !$0.isVirtual }, bounds: CGDisplayBounds) {
+                try await client.displays().filter { !$0.isVirtual }, bounds: bounds) {
                 if await client.followsSystemKeys(display) {
                     led.insert(display.id)
                     // 잠자기나 재연결 뒤에도 신호가 이어지도록 새로 고칠 때마다 다시 등록한다.
